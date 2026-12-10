@@ -192,6 +192,35 @@ def get_clean_of_hyperhazeoff(haze_path, dataset_name):
     raise ValueError(f'Invalid HyperHazeOff dataset name: {dataset_name}')
 
 
+def build_hyperhazeoff_real_pairs(hazy_paths, clean_paths=None):
+    """Pair each real hazy image with every clean reference in its scene."""
+    clean_by_scene = {}
+    for clean_path in sorted(clean_paths or []):
+        scene_dir = os.path.dirname(clean_path)
+        clean_by_scene.setdefault(scene_dir, []).append(clean_path)
+
+    pairs = []
+    for hazy_path in sorted(hazy_paths):
+        scene_dir = os.path.dirname(hazy_path)
+        scene_clean_paths = clean_by_scene.get(scene_dir, [])
+
+        if not scene_clean_paths:
+            extension = os.path.splitext(hazy_path)[1]
+            scene_clean_paths = sorted(
+                glob.glob(os.path.join(scene_dir, f'*_clean*{extension}'))
+            )
+
+        if not scene_clean_paths:
+            raise FileNotFoundError(
+                'No clean reference was found for the HyperHazeOffReal scene: '
+                f'{scene_dir}'
+            )
+
+        pairs.extend((hazy_path, clean_path) for clean_path in scene_clean_paths)
+
+    return pairs
+
+
 def _to_hwc_array(array, num_bands):
     array = np.asanyarray(array, dtype="float32")
     if array.ndim != 3:
@@ -300,9 +329,9 @@ def load_mat(loader, gt_path, lq_path):
 
 
 def load_hyperhazeoff(loader, path, dataset_name='HyperHazeOffSyn', num_bands=182,
-                      scale_factor=None, normalize_mode='auto'):
+                      scale_factor=None, normalize_mode='auto', gt_path=None):
     im_data = _to_hwc_array(loader(path), num_bands)
-    clean_path = get_clean_of_hyperhazeoff(path, dataset_name)
+    clean_path = gt_path or get_clean_of_hyperhazeoff(path, dataset_name)
     im_label = _to_hwc_array(loader(clean_path), num_bands)
 
     im_data = _normalize_hsi_array(im_data, scale_factor=scale_factor, normalize_mode=normalize_mode)
@@ -341,6 +370,12 @@ class HSIDehazeDataset(Dataset):
         self.num_bands = num_bands
         self.scale_factor = scale_factor
         self.normalize_mode = normalize_mode
+        self.real_pairs = None
+        if self.dataset_name == 'HyperHazeOffReal':
+            self.real_pairs = build_hyperhazeoff_real_pairs(
+                self.lq_path,
+                self.gt_path,
+            )
 
     def __getitem__(self, index):
         if self.dataset_name == 'HD' or self.dataset_name == 'HDD':
@@ -361,13 +396,19 @@ class HSIDehazeDataset(Dataset):
         elif self.dataset_name == 'UAV':
             lq, gt = load_mat(self.loader, self.gt_path[index], self.lq_path[index])
         elif self.dataset_name in ('HyperHazeOffSyn', 'HyperHazeOffReal'):
+            if self.dataset_name == 'HyperHazeOffReal':
+                lq_path, explicit_gt_path = self.real_pairs[index]
+            else:
+                lq_path = self.lq_path[index]
+                explicit_gt_path = None
             lq, gt = load_hyperhazeoff(
                 self.loader,
-                self.lq_path[index],
+                lq_path,
                 dataset_name=self.dataset_name,
                 num_bands=self.num_bands,
                 scale_factor=self.scale_factor,
                 normalize_mode=self.normalize_mode,
+                gt_path=explicit_gt_path,
             )
         else:
             raise ValueError('Invalid dataset name')
@@ -381,6 +422,8 @@ class HSIDehazeDataset(Dataset):
         return self.pipelines(results) if self.pipelines else results
 
     def __len__(self):
+        if self.real_pairs is not None:
+            return len(self.real_pairs)
         return len(self.lq_path)
 
     def evaluate(self, preds: List[np.ndarray], targets: List[np.ndarray], metric,
